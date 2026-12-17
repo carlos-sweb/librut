@@ -15,6 +15,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/c_api.zig"),
         .target = target,
         .optimize = optimize,
+        .pic = true,
+        .strip = optimize != .debug,
         .imports = &.{
             .{ .name = "rut", .module = rut_mod },
         },
@@ -165,4 +167,96 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(
         &b.addInstallFileWithDir(static_pc_file, .{ .custom = "lib/pkgconfig" }, "librut-static.pc").step,
     );
+
+    // ── Multi-target C-ABI distribution (`zig build libs`) ───
+    const libs_step = b.step("libs", "Cross-compile static and dynamic C-ABI libraries for all targets");
+    const strip_dist = optimize != .debug;
+
+    const static_targets = [_][]const u8{
+        "x86_64-linux-musl",
+        "aarch64-linux-musl",
+        "riscv64-linux-musl",
+        "aarch64-macos",
+        "x86_64-macos",
+        "x86_64-freebsd",
+        "aarch64-freebsd",
+        "x86_64-windows-gnu",
+        "aarch64-windows-gnu",
+    };
+
+    const dynamic_targets = [_][]const u8{
+        "x86_64-linux-gnu",
+        "aarch64-linux-gnu",
+        "riscv64-linux-gnu",
+        "x86_64-windows-gnu",
+        "aarch64-windows-gnu",
+    };
+
+    libs_step.dependOn(
+        &b.addInstallFileWithDir(b.path("include/rut.h"), .{ .custom = "dist/include" }, "rut.h").step,
+    );
+
+    for (static_targets) |triple| {
+        const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable;
+        const resolved = b.resolveTargetQuery(query);
+        const t_rut_mod = b.createModule(.{
+            .root_source_file = b.path("src/rut.zig"),
+            .target = resolved,
+            .optimize = optimize,
+        });
+        const t_c_mod = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = resolved,
+            .optimize = optimize,
+            .pic = true,
+            .strip = strip_dist,
+            .imports = &.{
+                .{ .name = "rut", .module = t_rut_mod },
+            },
+        });
+        const lib = b.addLibrary(.{
+            .linkage = .static,
+            .name = "rut_c",
+            .root_module = t_c_mod,
+        });
+        const install = b.addInstallArtifact(lib, .{
+            .dest_dir = .{ .override = .{ .custom = b.fmt("dist/lib/{s}", .{triple}) } },
+            .h_dir = .disabled,
+        });
+        libs_step.dependOn(&install.step);
+    }
+
+    for (dynamic_targets) |triple| {
+        const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable;
+        const resolved = b.resolveTargetQuery(query);
+        const t_rut_mod = b.createModule(.{
+            .root_source_file = b.path("src/rut.zig"),
+            .target = resolved,
+            .optimize = optimize,
+        });
+        const t_c_mod = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = resolved,
+            .optimize = optimize,
+            .pic = true,
+            .strip = strip_dist,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "rut", .module = t_rut_mod },
+            },
+        });
+        const lib = b.addLibrary(.{
+            .linkage = .dynamic,
+            .name = "rut",
+            .root_module = t_c_mod,
+        });
+        const out_dir: std.Build.InstallDir = .{ .custom = b.fmt("dist/lib/{s}", .{triple}) };
+        const install = b.addInstallArtifact(lib, .{
+            .dest_dir = .{ .override = out_dir },
+            .implib_dir = if (resolved.result.os.tag == .windows) .{ .override = out_dir } else .disabled,
+            .pdb_dir = .disabled,
+            .h_dir = .disabled,
+        });
+        libs_step.dependOn(&install.step);
+    }
 }
